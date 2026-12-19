@@ -46,10 +46,6 @@ import com.liveswap.ai.model.TargetFaceProfile
 import com.liveswap.ai.ui.theme.StudioColors
 import java.io.File
 
-/**
- * Floating horizontal Target Face Library carousel for 0ms instant face switching
- * directly on top of the live camera feed.
- */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TargetFaceStrip(
@@ -71,7 +67,6 @@ fun TargetFaceStrip(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // 1. Add New Target Portrait button
         item(key = "add_face") {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -112,7 +107,6 @@ fun TargetFaceStrip(
             }
         }
 
-        // 2. Original Camera / Bypass button
         item(key = "original_cam") {
             val isOriginalActive = !swapEnabled || selectedFaceId == null
             Column(
@@ -134,7 +128,7 @@ fun TargetFaceStrip(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.VisibilityOff,
-                        contentDescription = "Mặt thật",
+                        contentDescription = "Mặt gốc",
                         tint = if (isOriginalActive) Color.White else StudioColors.TextSecondary,
                         modifier = Modifier.size(24.dp)
                     )
@@ -149,7 +143,6 @@ fun TargetFaceStrip(
             }
         }
 
-        // 3. Saved Target Faces in Library (tap to switch instantly, long-press to delete)
         items(profiles, key = { it.id }) { profile ->
             val isSelected = swapEnabled && selectedFaceId == profile.id
             Column(
@@ -178,7 +171,6 @@ fun TargetFaceStrip(
                             )
                     )
 
-                    // Small AI badge indicating cached 512-dim ArcFace identity vector is ready
                     if (profile.hasArcFaceEmbedding) {
                         Box(
                             modifier = Modifier

@@ -28,10 +28,8 @@ import kotlin.math.min
 
 /**
  * Persistent Target Face Library backed by internal storage (`filesDir/faces/`).
- *
- * Saves EXIF-corrected portrait images, face-cropped thumbnails, 478 MediaPipe landmarks,
- * precomputed Delaunay triangles, and 512-dim ArcFace identity embeddings so switching
- * between target portraits during live camera preview takes < 3 milliseconds.
+ * Precomputes and caches 478 landmarks, Delaunay triangles, skin-color stats, and 512-dim
+ * ArcFace embeddings so switching portraits during live 60 FPS GPU preview is instantaneous.
  */
 class TargetFaceRepository(private val context: Context) {
 
@@ -49,11 +47,6 @@ class TargetFaceRepository(private val context: Context) {
         readIndex()
     }
 
-    /**
-     * Imports a portrait photo from Android Photo Picker [uri], fixes EXIF orientation,
-     * runs MediaPipe + ArcFace analysis via [pipeline], persists all cached artifacts,
-     * and returns the ready-to-use [LoadedTargetFace].
-     */
     suspend fun importPortrait(
         uri: Uri,
         displayName: String,
@@ -74,7 +67,6 @@ class TargetFaceRepository(private val context: Context) {
             val portraitFile = File(facesDir, "${id}_portrait.png")
             val thumbFile = File(facesDir, "${id}_thumb.jpg")
 
-            // Save clean oriented portrait & face-centered square thumbnail
             FileOutputStream(portraitFile).use { fos ->
                 decoded.compress(Bitmap.CompressFormat.PNG, 100, fos)
             }
@@ -85,16 +77,16 @@ class TargetFaceRepository(private val context: Context) {
             thumb.recycle()
             decoded.recycle()
 
-            // Save binary caches for instant runtime switching
             writeFloatArray(File(facesDir, "${id}_landmarks.bin"), analyzed.landmarks)
             writeIntArray(File(facesDir, "${id}_triangles.bin"), analyzed.delaunayTriangles)
+            writeFloatArray(File(facesDir, "${id}_colorstats.bin"), analyzed.meanRgb + analyzed.stdRgb)
             analyzed.arcFaceEmbedding?.let {
                 writeFloatArray(File(facesDir, "${id}_embedding.bin"), it)
             }
 
             val profile = TargetFaceProfile(
                 id = id,
-                displayName = displayName.ifBlank { "Khuôn mặt #${readIndex().size + 1}" },
+                displayName = displayName.ifBlank { "Mẫu #${readIndex().size + 1}" },
                 imagePath = portraitFile.absolutePath,
                 thumbnailPath = thumbFile.absolutePath,
                 createdAtMs = System.currentTimeMillis(),
@@ -114,7 +106,9 @@ class TargetFaceRepository(private val context: Context) {
                     portraitWidth = analyzed.width,
                     portraitHeight = analyzed.height,
                     meshLandmarks = analyzed.landmarks,
-                    delaunayTriangles = analyzed.delaunayTriangles
+                    delaunayTriangles = analyzed.delaunayTriangles,
+                    portraitMeanRgb = analyzed.meanRgb,
+                    portraitStdRgb = analyzed.stdRgb
                 )
             )
         } catch (t: Throwable) {
@@ -123,10 +117,6 @@ class TargetFaceRepository(private val context: Context) {
         }
     }
 
-    /**
-     * Loads a saved [TargetFaceProfile] into memory. If ArcFace model was installed *after*
-     * this portrait was imported, automatically extracts and caches its 512-dim embedding now.
-     */
     suspend fun loadTargetFace(
         profile: TargetFaceProfile,
         pipeline: FaceSwapPipeline
@@ -153,10 +143,21 @@ class TargetFaceRepository(private val context: Context) {
 
             val landmarks = readFloatArray(File(facesDir, "${profile.id}_landmarks.bin"))
             val triangles = readIntArray(File(facesDir, "${profile.id}_triangles.bin"))
+            val colorStats = readFloatArray(File(facesDir, "${profile.id}_colorstats.bin"))
             var embedding = readFloatArray(File(facesDir, "${profile.id}_embedding.bin"))
             var latent: FloatArray? = null
 
-            // Backfill ArcFace embedding automatically if ArcFace became available after import
+            val meanRgb = if (colorStats != null && colorStats.size >= 6) {
+                floatArrayOf(colorStats[0], colorStats[1], colorStats[2])
+            } else {
+                floatArrayOf(0.55f, 0.45f, 0.40f)
+            }
+            val stdRgb = if (colorStats != null && colorStats.size >= 6) {
+                floatArrayOf(colorStats[3], colorStats[4], colorStats[5])
+            } else {
+                floatArrayOf(0.18f, 0.16f, 0.15f)
+            }
+
             if (embedding == null && landmarks != null && pipeline.isArcFaceReady) {
                 val (computedEmb, computedLatent) = pipeline.computeEmbeddingForRgbBytes(rgbBytes, w, h, landmarks)
                 if (computedEmb != null) {
@@ -177,7 +178,9 @@ class TargetFaceRepository(private val context: Context) {
                 portraitWidth = w,
                 portraitHeight = h,
                 meshLandmarks = landmarks,
-                delaunayTriangles = triangles
+                delaunayTriangles = triangles,
+                portraitMeanRgb = meanRgb,
+                portraitStdRgb = stdRgb
             )
         } catch (t: Throwable) {
             Log.e(TAG, "Failed loading target face ${profile.id}", t)
@@ -194,6 +197,7 @@ class TargetFaceRepository(private val context: Context) {
             "${profileId}_thumb.jpg",
             "${profileId}_landmarks.bin",
             "${profileId}_triangles.bin",
+            "${profileId}_colorstats.bin",
             "${profileId}_embedding.bin"
         ).forEach { File(facesDir, it).delete() }
 
@@ -208,7 +212,6 @@ class TargetFaceRepository(private val context: Context) {
     }
 
     private fun decodeOrientedBitmap(uri: Uri): Bitmap? {
-        // 1. Read EXIF orientation
         val exifOrientation = context.contentResolver.openInputStream(uri)?.use { stream ->
             ExifInterface(stream).getAttributeInt(
                 ExifInterface.TAG_ORIENTATION,
@@ -216,16 +219,13 @@ class TargetFaceRepository(private val context: Context) {
             )
         } ?: ExifInterface.ORIENTATION_NORMAL
 
-        // 2. Decode bounds first to prevent OOM on 50MP OnePlus photos
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
         if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
 
         var sampleSize = 1
         val maxSide = max(opts.outWidth, opts.outHeight)
-        while (maxSide / (sampleSize * 2) >= MAX_PORTRAIT_DIM) {
-            sampleSize *= 2
-        }
+        while (maxSide / (sampleSize * 2) >= MAX_PORTRAIT_DIM) sampleSize *= 2
 
         val decodeOpts = BitmapFactory.Options().apply {
             inSampleSize = sampleSize
@@ -235,7 +235,6 @@ class TargetFaceRepository(private val context: Context) {
             BitmapFactory.decodeStream(it, null, decodeOpts)
         } ?: return null
 
-        // 3. Apply EXIF rotation + final clean downscale to <= MAX_PORTRAIT_DIM
         val matrix = Matrix()
         when (exifOrientation) {
             ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)

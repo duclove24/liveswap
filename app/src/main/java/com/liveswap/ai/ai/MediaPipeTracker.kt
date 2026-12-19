@@ -15,9 +15,9 @@ import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
 
 /**
- * Manages MediaPipe FaceLandmarker (478 3D landmarks) loaded directly from local app storage
- * via memory-mapped [MappedByteBuffer], keeping separate VIDEO (real-time camera) and IMAGE
- * (target portrait import) instances so monotonic video timestamps are never disrupted.
+ * Manages MediaPipe FaceLandmarker (478 3D landmarks) loaded from disk via [MappedByteBuffer].
+ * Prioritizes Adreno GPU (`Delegate.GPU`) for real-time VIDEO stream tracking with automatic
+ * CPU fallback so initialization never crashes on any device.
  */
 class MediaPipeTracker(private val context: Context) {
 
@@ -30,6 +30,10 @@ class MediaPipeTracker(private val context: Context) {
 
     @Volatile
     private var imageLandmarker: FaceLandmarker? = null
+
+    @Volatile
+    var activeDelegateLabel: String = "—"
+        private set
 
     private var lastVideoTimestampMs: Long = 0L
     private val videoLandmarkBuffer = FloatArray(FaceAlignment.LANDMARK_COUNT * 2)
@@ -45,12 +49,8 @@ class MediaPipeTracker(private val context: Context) {
         }
 
         return try {
-            val videoBuffer = mapFileReadOnly(modelFile)
-            val imageBuffer = mapFileReadOnly(modelFile)
-
-            // Try GPU delegate for real-time VIDEO stream; gracefully fall back to CPU if unsupported
             val usedDelegate = try {
-                videoLandmarker = createLandmarker(videoBuffer, RunningMode.VIDEO, Delegate.GPU)
+                videoLandmarker = createLandmarker(mapFileReadOnly(modelFile), RunningMode.VIDEO, Delegate.GPU)
                 "GPU"
             } catch (gpuError: Throwable) {
                 Log.w(TAG, "MediaPipe GPU delegate unavailable, falling back to CPU", gpuError)
@@ -58,11 +58,11 @@ class MediaPipeTracker(private val context: Context) {
                 "CPU"
             }
 
-            // Use CPU for static portrait IMAGE mode for maximum reliability across threads
-            imageLandmarker = createLandmarker(imageBuffer, RunningMode.IMAGE, Delegate.CPU)
+            imageLandmarker = createLandmarker(mapFileReadOnly(modelFile), RunningMode.IMAGE, Delegate.CPU)
             lastVideoTimestampMs = 0L
+            activeDelegateLabel = usedDelegate
 
-            Log.i(TAG, "MediaPipe FaceLandmarker initialized successfully (video delegate=$usedDelegate)")
+            Log.i(TAG, "MediaPipe FaceLandmarker initialized (video delegate=$usedDelegate)")
             Result.success(usedDelegate)
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to initialize MediaPipe FaceLandmarker", t)
@@ -103,10 +103,6 @@ class MediaPipeTracker(private val context: Context) {
         return FaceLandmarker.createFromOptions(context, options)
     }
 
-    /**
-     * Synchronous real-time detection for a portrait-oriented upright camera frame (ARGB_8888).
-     * Returns an internal reusable FloatArray(478 * 2) of normalized (x, y) landmarks, or null.
-     */
     @Synchronized
     fun detectVideoFrame(bitmap: Bitmap, timestampMs: Long): FloatArray? {
         val landmarker = videoLandmarker ?: return null
@@ -133,10 +129,6 @@ class MediaPipeTracker(private val context: Context) {
         return videoLandmarkBuffer
     }
 
-    /**
-     * Static detection for an imported target portrait image.
-     * Returns a freshly allocated FloatArray(478 * 2) of normalized (x, y) coordinates, or null.
-     */
     @Synchronized
     fun detectStaticPortrait(bitmap: Bitmap): FloatArray? {
         val landmarker = imageLandmarker ?: return null
@@ -171,6 +163,7 @@ class MediaPipeTracker(private val context: Context) {
         runCatching { imageLandmarker?.close() }
         videoLandmarker = null
         imageLandmarker = null
+        activeDelegateLabel = "—"
         lastVideoTimestampMs = 0L
     }
 }

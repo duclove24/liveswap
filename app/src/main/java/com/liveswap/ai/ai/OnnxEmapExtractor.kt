@@ -13,11 +13,8 @@ import java.nio.ByteOrder
 
 /**
  * Pure-Kotlin streaming ONNX Protobuf reader that extracts the 512x512 `emap` embedding
- * projection matrix directly from `inswapper_128.onnx` (or `inswapper_128_fp16.onnx`)
- * using < 4 MB RAM, then caches it as a 1 MB binary file (`emap.bin`) for instant loading.
- *
- * In InsightFace `inswapper_128.onnx`, `emap` is the final initializer tensor of shape [512, 512]
- * inside `ModelProto.graph` (field 7) -> `GraphProto.initializer` (field 5).
+ * projection matrix directly from `inswapper_128_fp16.onnx` or `inswapper_128.onnx`
+ * using < 4 MB RAM, then caches it as a 1 MB binary file (`emap.bin`).
  */
 object OnnxEmapExtractor {
 
@@ -26,20 +23,14 @@ object OnnxEmapExtractor {
     const val EMAP_ELEMENT_COUNT = EMAP_DIM * EMAP_DIM // 262,144
     const val EMAP_BYTE_SIZE = EMAP_ELEMENT_COUNT * 4   // 1,048,576 bytes (1 MB)
 
-    // ONNX TensorProto DataType enum values
     private const val ONNX_DTYPE_FLOAT32 = 1
     private const val ONNX_DTYPE_FLOAT16 = 10
 
-    // Protobuf wire types
     private const val WIRE_VARINT = 0
     private const val WIRE_64BIT = 1
     private const val WIRE_LENGTH_DELIMITED = 2
     private const val WIRE_32BIT = 5
 
-    /**
-     * Loads `emap` from [cacheFile] if valid; otherwise streams [onnxFile] to extract it
-     * and writes [cacheFile] for instant reuse on subsequent launches.
-     */
     fun loadOrExtract(onnxFile: File, cacheFile: File): FloatArray {
         if (cacheFile.exists() && cacheFile.length() == EMAP_BYTE_SIZE.toLong()) {
             val cached = readEmapBin(cacheFile)
@@ -53,7 +44,7 @@ object OnnxEmapExtractor {
         val extracted = extractFromOnnxFile(onnxFile)
             ?: throw IllegalStateException(
                 "Không tìm thấy ma trận emap (512x512) trong file ${onnxFile.name}. " +
-                    "Hãy kiểm tra lại file inswapper_128.onnx hợp lệ."
+                    "Hãy kiểm tra lại file inswapper_128_fp16.onnx / inswapper_128.onnx hợp lệ."
             )
 
         writeEmapBin(cacheFile, extracted)
@@ -77,9 +68,7 @@ object OnnxEmapExtractor {
     private fun writeEmapBin(file: File, data: FloatArray) {
         val bb = ByteBuffer.allocate(EMAP_BYTE_SIZE).order(ByteOrder.LITTLE_ENDIAN)
         bb.asFloatBuffer().put(data)
-        FileOutputStream(file).use { fos ->
-            fos.write(bb.array())
-        }
+        FileOutputStream(file).use { fos -> fos.write(bb.array()) }
     }
 
     private fun extractFromOnnxFile(onnxFile: File): FloatArray? {
@@ -90,7 +79,6 @@ object OnnxEmapExtractor {
                 val fieldNumber = tag ushr 3
                 val wireType = tag and 0x07
 
-                // ModelProto field 7 = graph (GraphProto)
                 if (fieldNumber == 7 && wireType == WIRE_LENGTH_DELIMITED) {
                     val graphLength = reader.readVarintLong()
                     val result = scanGraphForEmap(reader, graphLength)
@@ -103,10 +91,6 @@ object OnnxEmapExtractor {
         return null
     }
 
-    /**
-     * Scans all `GraphProto.initializer` entries (field 5) and returns the last initializer
-     * with shape [512, 512] (or matching 262,144 elements), matching `model.graph.initializer[-1]`.
-     */
     private fun scanGraphForEmap(reader: ProtoStreamReader, graphLength: Long): FloatArray? {
         val graphEndPos = reader.bytesRead + graphLength
         var candidateEmap: FloatArray? = null
@@ -116,16 +100,11 @@ object OnnxEmapExtractor {
             val fieldNumber = tag ushr 3
             val wireType = tag and 0x07
 
-            // GraphProto field 5 = repeated TensorProto initializer
             if (fieldNumber == 5 && wireType == WIRE_LENGTH_DELIMITED) {
                 val tensorLen = reader.readVarintLong()
-                // An emap tensor (512x512 FP16 or FP32) is between ~512 KB and ~1.5 MB.
-                // Skip huge conv weights or tiny bias vectors in O(1) without allocating memory!
                 if (tensorLen in 500_000L..2_100_000L) {
                     val parsed = parseTensorIfEmap(reader, tensorLen)
-                    if (parsed != null) {
-                        candidateEmap = parsed
-                    }
+                    if (parsed != null) candidateEmap = parsed
                 } else {
                     reader.skipExact(tensorLen)
                 }
@@ -134,7 +113,6 @@ object OnnxEmapExtractor {
             }
         }
 
-        // Consume any trailing bytes in graph if needed
         if (reader.bytesRead < graphEndPos) {
             reader.skipExact(graphEndPos - reader.bytesRead)
         }
@@ -155,7 +133,6 @@ object OnnxEmapExtractor {
             val wireType = tag and 0x07
 
             when (fieldNumber) {
-                // TensorProto.dims (field 1: repeated int64)
                 1 -> {
                     if (wireType == WIRE_VARINT) {
                         dims.add(reader.readVarintLong())
@@ -169,7 +146,6 @@ object OnnxEmapExtractor {
                         reader.skipField(wireType)
                     }
                 }
-                // TensorProto.data_type (field 2: int32)
                 2 -> {
                     if (wireType == WIRE_VARINT) {
                         dataType = reader.readVarintLong().toInt()
@@ -177,7 +153,6 @@ object OnnxEmapExtractor {
                         reader.skipField(wireType)
                     }
                 }
-                // TensorProto.float_data (field 4: repeated float)
                 4 -> {
                     if (wireType == WIRE_LENGTH_DELIMITED) {
                         val byteLen = reader.readVarintLong().toInt()
@@ -193,7 +168,6 @@ object OnnxEmapExtractor {
                         reader.skipField(wireType)
                     }
                 }
-                // TensorProto.int32_data (field 5: sometimes used for unpacked FP16)
                 5 -> {
                     if (wireType == WIRE_LENGTH_DELIMITED && dataType == ONNX_DTYPE_FLOAT16) {
                         val packedLen = reader.readVarintLong()
@@ -209,7 +183,6 @@ object OnnxEmapExtractor {
                         reader.skipField(wireType)
                     }
                 }
-                // TensorProto.raw_data (field 9: bytes)
                 9 -> {
                     if (wireType == WIRE_LENGTH_DELIMITED) {
                         val byteLen = reader.readVarintLong().toInt()
@@ -230,12 +203,10 @@ object OnnxEmapExtractor {
             reader.skipExact(tensorEndPos - reader.bytesRead)
         }
 
-        // Verify shape matches [512, 512]
         val isEmapShape = dims.size == 2 && dims[0] == EMAP_DIM.toLong() && dims[1] == EMAP_DIM.toLong()
         if (!isEmapShape) return null
 
         if (floatData != null) return floatData
-
         if (int32HalfData != null) {
             return FloatArray(EMAP_ELEMENT_COUNT) { i -> Half.toFloat(int32HalfData[i]) }
         }
@@ -255,9 +226,6 @@ object OnnxEmapExtractor {
         }
     }
 
-    /**
-     * Minimal zero-dependency binary Protobuf stream reader with exact byte-position tracking.
-     */
     private class ProtoStreamReader(private val input: InputStream) {
         var bytesRead: Long = 0L
             private set
@@ -300,10 +268,7 @@ object OnnxEmapExtractor {
             when (wireType) {
                 WIRE_VARINT -> readVarintLong()
                 WIRE_64BIT -> skipExact(8L)
-                WIRE_LENGTH_DELIMITED -> {
-                    val len = readVarintLong()
-                    skipExact(len)
-                }
+                WIRE_LENGTH_DELIMITED -> skipExact(readVarintLong())
                 WIRE_32BIT -> skipExact(4L)
                 else -> throw IllegalStateException("Unsupported protobuf wire type: $wireType")
             }

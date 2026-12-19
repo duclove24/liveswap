@@ -4,14 +4,13 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.os.SystemClock
 import android.util.Log
+import com.liveswap.ai.gpu.GpuSwapFrameData
 import com.liveswap.ai.model.ExecutionBackend
 import com.liveswap.ai.model.LoadedTargetFace
 import com.liveswap.ai.model.SwapConfig
 import com.liveswap.ai.model.SwapMode
-import com.liveswap.ai.model.TelemetryStats
 import org.opencv.android.Utils
 import org.opencv.core.Core
-import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.Scalar
 import org.opencv.core.Size
@@ -21,16 +20,11 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
 /**
- * Unified real-time Face Swap orchestration pipeline.
+ * Decoupled asynchronous AI pipeline running exclusively in the background while the live
+ * camera preview renders continuously at 60 FPS on the Adreno 750 OpenGL ES 3.0 GPU.
  *
- * Frame flow (runs sequentially on CameraX's dedicated single-thread analysis executor):
- * 1. Camera RGBA Bitmap -> OpenCV rotate & front-mirror -> upright RGBA + RGB Mats.
- * 2. MediaPipe FaceLandmarker (`detectVideoFrame`) -> 478 normalized landmarks.
- * 3. Optional One-Euro temporal smoothing to eliminate jitter.
- * 4. Branch by [SwapMode]:
- *    - [SwapMode.AI_INSWAPPER]: 5-point Umeyama alignment -> 128x128 crop -> ONNX InSwapper -> OpenCV ROI blend.
- *    - [SwapMode.MESH_3D_WARP]: OpenCV Delaunay 3D triangle warp -> OpenCV ROI blend.
- * 5. Output rendered into an immutable ARGB_8888 Bitmap for smooth Compose Canvas rendering.
+ * Zero CPU full-frame blending: outputs lightweight [GpuSwapFrameData] (49 KB 128x128 RGB +
+ * landmarks + color stats + eye/mouth ellipses) directly to [GpuFaceSwapRenderer].
  */
 class FaceSwapPipeline(context: Context) {
 
@@ -42,38 +36,34 @@ class FaceSwapPipeline(context: Context) {
 
     val mediaPipeTracker = MediaPipeTracker(context)
     val arcFaceRecognizer = ArcFaceRecognizer()
-    val inSwapperEngine = InSwapperEngine()
-    private val blender = OpenCvBlender()
-    private val meshWarpEngine = Mesh3DWarpEngine()
+    val inSwapperEngine = InSwapperEngine(context)
     private val landmarkSmoother = LandmarkSmoother()
 
     @Volatile
     private var activeTargetFace: LoadedTargetFace? = null
 
-    // Reusable working Mats (owned exclusively under `lock`)
+    // Lightweight reusable Mats (analysis stream only — tiny 480p/360p)
     private var rawRgbaMat = Mat()
     private var orientedRgbaMat = Mat()
     private var workingRgbMat = Mat()
     private var aligned128RgbMat = Mat()
-    private var swapped128RgbMat = Mat(InSwapperEngine.INPUT_SIZE, InSwapperEngine.INPUT_SIZE, CvType.CV_8UC3)
     private var mediaPipeBitmap: Bitmap? = null
 
-    // Double-buffered display Bitmaps to avoid mutating a Bitmap while Compose UI is drawing it
-    private var displayBitmapA: Bitmap? = null
-    private var displayBitmapB: Bitmap? = null
-    private var useBufferA = true
+    private var swapVersionCounter = 0L
 
-    // Exponential moving average telemetry trackers
-    private var emaFps = 0f
-    private var emaTotalMs = 0f
+    // Telemetry EMA trackers
+    private var emaAiFps = 0f
     private var emaLandmarkMs = 0f
     private var emaInferenceMs = 0f
-    private var emaBlendMs = 0f
-    private var lastFrameTickMs = 0L
+    private var lastAiTickMs = 0L
 
-    data class FrameOutput(
-        val bitmap: Bitmap,
-        val stats: TelemetryStats
+    data class AiFrameOutcome(
+        val gpuFrame: GpuSwapFrameData,
+        val aiFps: Float,
+        val landmarkMs: Float,
+        val inferenceMs: Float,
+        val activeModeLabel: String,
+        val activeBackendLabel: String
     )
 
     val isMediaPipeReady: Boolean get() = mediaPipeTracker.isReady
@@ -95,7 +85,6 @@ class FaceSwapPipeline(context: Context) {
         backend: ExecutionBackend
     ): Result<String> = lock.withLock {
         val result = inSwapperEngine.initialize(modelFile, emapCacheFile, backend)
-        // If a target face is already active and has an ArcFace embedding, compute its latent immediately
         if (result.isSuccess) {
             activeTargetFace?.let { target ->
                 if (target.inSwapperLatent == null && target.arcFaceEmbedding != null) {
@@ -117,10 +106,6 @@ class FaceSwapPipeline(context: Context) {
         landmarkSmoother.reset()
     }
 
-    /**
-     * Extracts both MediaPipe 478 landmarks, Delaunay triangles, and (if ArcFace is ready)
-     * 512-dim identity embedding + InSwapper latent from an imported portrait Bitmap.
-     */
     data class AnalyzedPortrait(
         val landmarks: FloatArray,
         val delaunayTriangles: IntArray,
@@ -128,7 +113,9 @@ class FaceSwapPipeline(context: Context) {
         val inSwapperLatent: FloatArray?,
         val portraitRgbBytes: ByteArray,
         val width: Int,
-        val height: Int
+        val height: Int,
+        val meanRgb: FloatArray,
+        val stdRgb: FloatArray
     )
 
     fun analyzeTargetPortrait(portraitBitmap: Bitmap): Result<AnalyzedPortrait> = lock.withLock {
@@ -147,11 +134,12 @@ class FaceSwapPipeline(context: Context) {
         val h = portraitBitmap.height
         val rgba = Mat()
         val rgb = Mat()
+        val aligned128 = Mat()
         try {
             Utils.bitmapToMat(portraitBitmap, rgba)
             Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
 
-            val triangles = Mesh3DWarpEngine.computeDelaunayTriangles(landmarks, w, h)
+            val triangles = FaceAlignment.computeDelaunayTriangles(landmarks, w, h)
             val embedding = if (arcFaceRecognizer.isReady) {
                 arcFaceRecognizer.extractEmbedding(rgb, landmarks)
             } else {
@@ -161,6 +149,28 @@ class FaceSwapPipeline(context: Context) {
                 inSwapperEngine.projectEmbeddingToLatent(embedding)
             } else {
                 null
+            }
+
+            // Compute portrait face skin color stats once for GPU 3D Mesh color matching
+            val meanRgb = floatArrayOf(0.55f, 0.45f, 0.40f)
+            val stdRgb = floatArrayOf(0.18f, 0.16f, 0.15f)
+            val kps5 = FaceAlignment.extractFiveKeypoints(landmarks, w, h)
+            val m128 = FaceAlignment.estimateSimilarityTransform(kps5, FaceAlignment.ARCFACE_DST_128)
+            if (m128 != null) {
+                val affine = FaceAlignment.toAffineMat(m128)
+                try {
+                    Imgproc.warpAffine(
+                        rgb, aligned128, affine,
+                        Size(InSwapperEngine.INPUT_SIZE.toDouble(), InSwapperEngine.INPUT_SIZE.toDouble())
+                    )
+                    val cropBytes = ByteArray(InSwapperEngine.RGB_BYTE_SIZE)
+                    aligned128.get(0, 0, cropBytes)
+                    FaceAlignment.computeCoreRgbStats(
+                        cropBytes, InSwapperEngine.INPUT_SIZE, InSwapperEngine.INPUT_SIZE, meanRgb, stdRgb
+                    )
+                } finally {
+                    affine.release()
+                }
             }
 
             val rgbBytes = ByteArray(w * h * 3)
@@ -174,7 +184,9 @@ class FaceSwapPipeline(context: Context) {
                     inSwapperLatent = latent,
                     portraitRgbBytes = rgbBytes,
                     width = w,
-                    height = h
+                    height = h,
+                    meanRgb = meanRgb,
+                    stdRgb = stdRgb
                 )
             )
         } catch (t: Throwable) {
@@ -183,13 +195,10 @@ class FaceSwapPipeline(context: Context) {
         } finally {
             rgba.release()
             rgb.release()
+            aligned128.release()
         }
     }
 
-    /**
-     * Computes ArcFace embedding + InSwapper latent for an already-imported target portrait
-     * once ONNX models finish downloading.
-     */
     fun computeEmbeddingForRgbBytes(
         rgbBytes: ByteArray,
         width: Int,
@@ -197,7 +206,7 @@ class FaceSwapPipeline(context: Context) {
         landmarks: FloatArray
     ): Pair<FloatArray?, FloatArray?> = lock.withLock {
         if (!arcFaceRecognizer.isReady) return Pair(null, null)
-        val mat = Mat(height, width, CvType.CV_8UC3)
+        val mat = Mat(height, width, org.opencv.core.CvType.CV_8UC3)
         try {
             mat.put(0, 0, rgbBytes)
             val emb = arcFaceRecognizer.extractEmbedding(mat, landmarks)
@@ -213,18 +222,17 @@ class FaceSwapPipeline(context: Context) {
     }
 
     /**
-     * Processes a single camera frame end-to-end and returns the composited output Bitmap + telemetry.
+     * Analyzes one background camera frame and produces a GPU-ready [GpuSwapFrameData] packet.
      */
-    fun processCameraFrame(
+    fun analyzeCameraFrameForGpu(
         rawCameraBitmap: Bitmap,
         rotationDegrees: Int,
         mirrorHorizontally: Boolean,
         config: SwapConfig
-    ): FrameOutput = lock.withLock {
-        val frameStartNs = SystemClock.elapsedRealtimeNanos()
+    ): AiFrameOutcome = lock.withLock {
         val nowMs = SystemClock.uptimeMillis()
 
-        // 1. Orient camera frame upright (portrait) using OpenCV native SIMD rotate + flip
+        // 1. Orient small analysis frame upright
         Utils.bitmapToMat(rawCameraBitmap, rawRgbaMat)
         when ((rotationDegrees % 360 + 360) % 360) {
             90 -> Core.rotate(rawRgbaMat, orientedRgbaMat, Core.ROTATE_90_CLOCKWISE)
@@ -238,164 +246,225 @@ class FaceSwapPipeline(context: Context) {
 
         val frameW = orientedRgbaMat.cols()
         val frameH = orientedRgbaMat.rows()
-        Imgproc.cvtColor(orientedRgbaMat, workingRgbMat, Imgproc.COLOR_RGBA2RGB)
+        val camAspect = frameW.toFloat() / frameH.toFloat()
 
         var landmarkMs = 0f
         var inferenceMs = 0f
-        var blendMs = 0f
-        var faceDetected = false
         var activeModeLabel = "Camera gốc"
         var activeBackendLabel = "—"
 
         val target = activeTargetFace
-        val shouldRunTracker = mediaPipeTracker.isReady &&
+        val shouldTrack = mediaPipeTracker.isReady &&
             (config.showLandmarksOverlay || (config.swapEnabled && target != null))
 
-        if (shouldRunTracker) {
-            val mpBmp = ensureBitmap(mediaPipeBitmap, frameW, frameH).also { mediaPipeBitmap = it }
-            Utils.matToBitmap(orientedRgbaMat, mpBmp)
-
-            val lmStartNs = SystemClock.elapsedRealtimeNanos()
-            val rawLandmarks = mediaPipeTracker.detectVideoFrame(mpBmp, nowMs)
-            landmarkMs = (SystemClock.elapsedRealtimeNanos() - lmStartNs) / 1_000_000f
-
-            if (rawLandmarks != null) {
-                faceDetected = true
-                val landmarks = if (config.temporalSmoothing) {
-                    landmarkSmoother.filter(rawLandmarks, nowMs)
-                } else {
-                    rawLandmarks
-                }
-
-                if (config.swapEnabled && target != null) {
-                    val canRunAi = inSwapperEngine.isReady && target.inSwapperLatent != null
-                    val runAiMode = config.swapMode == SwapMode.AI_INSWAPPER && canRunAi
-
-                    if (runAiMode) {
-                        activeModeLabel = "AI InSwapper 128"
-                        activeBackendLabel = inSwapperEngine.activeBackendLabel
-
-                        val infStartNs = SystemClock.elapsedRealtimeNanos()
-                        val kps5 = FaceAlignment.extractFiveKeypoints(landmarks, frameW, frameH)
-                        val m128 = FaceAlignment.estimateSimilarityTransform(kps5, FaceAlignment.ARCFACE_DST_128)
-                        val invM128 = m128?.let { FaceAlignment.invertSimilarityTransform(it) }
-
-                        if (m128 != null && invM128 != null) {
-                            val affineMat = FaceAlignment.toAffineMat(m128)
-                            try {
-                                Imgproc.warpAffine(
-                                    workingRgbMat,
-                                    aligned128RgbMat,
-                                    affineMat,
-                                    Size(
-                                        InSwapperEngine.INPUT_SIZE.toDouble(),
-                                        InSwapperEngine.INPUT_SIZE.toDouble()
-                                    ),
-                                    Imgproc.INTER_LINEAR,
-                                    Core.BORDER_CONSTANT,
-                                    Scalar(0.0, 0.0, 0.0)
-                                )
-                            } finally {
-                                affineMat.release()
-                            }
-
-                            val swappedOk = inSwapperEngine.swapAlignedFace(
-                                targetAligned128Rgb = aligned128RgbMat,
-                                sourceLatent = target.inSwapperLatent!!,
-                                outSwapped128Rgb = swapped128RgbMat
-                            )
-                            inferenceMs = (SystemClock.elapsedRealtimeNanos() - infStartNs) / 1_000_000f
-
-                            if (swappedOk) {
-                                val blendStartNs = SystemClock.elapsedRealtimeNanos()
-                                blender.blendInSwapperResult(
-                                    frameRgb = workingRgbMat,
-                                    swapped128Rgb = swapped128RgbMat,
-                                    invAffineToFrame = invM128,
-                                    landmarks = landmarks,
-                                    config = config
-                                )
-                                if (config.splitComparison) {
-                                    blender.drawSplitDivider(workingRgbMat)
-                                }
-                                blendMs = (SystemClock.elapsedRealtimeNanos() - blendStartNs) / 1_000_000f
-                            }
-                        }
-                    } else if (target.meshLandmarks != null && target.delaunayTriangles != null) {
-                        activeModeLabel = if (config.swapMode == SwapMode.AI_INSWAPPER) {
-                            "Lưới 3D (Chờ ONNX)"
-                        } else {
-                            "Biến dạng lưới 3D"
-                        }
-                        activeBackendLabel = "OpenCV SIMD"
-
-                        val blendStartNs = SystemClock.elapsedRealtimeNanos()
-                        meshWarpEngine.warpAndBlend(
-                            frameRgb = workingRgbMat,
-                            liveLandmarks = landmarks,
-                            targetFace = target,
-                            blender = blender,
-                            config = config
-                        )
-                        if (config.splitComparison) {
-                            blender.drawSplitDivider(workingRgbMat)
-                        }
-                        blendMs = (SystemClock.elapsedRealtimeNanos() - blendStartNs) / 1_000_000f
-                    }
-                } else if (!config.swapEnabled) {
-                    activeModeLabel = "Đang tắt đổi mặt"
-                } else {
-                    activeModeLabel = "Chưa chọn khuôn mặt đích"
-                }
-
-                if (config.showLandmarksOverlay) {
-                    blender.drawLandmarksDebug(workingRgbMat, landmarks)
-                }
-            } else {
-                activeModeLabel = if (!config.swapEnabled) "Đang tắt đổi mặt" else "Đưa mặt vào khung hình"
+        if (!shouldTrack) {
+            activeModeLabel = when {
+                !mediaPipeTracker.isReady -> "Cần tải MediaPipe"
+                !config.swapEnabled -> "Đang tắt đổi mặt"
+                else -> "Chọn khuôn mặt đích"
             }
-        } else if (!mediaPipeTracker.isReady) {
-            activeModeLabel = "Cần tải MediaPipe model"
+            return buildEmptyOutcome(activeModeLabel, activeBackendLabel, nowMs)
         }
 
-        // Convert final RGB back into RGBA and copy to alternating display Bitmap buffer
-        Imgproc.cvtColor(workingRgbMat, orientedRgbaMat, Imgproc.COLOR_RGB2RGBA)
-        val outBitmap = if (useBufferA) {
-            ensureBitmap(displayBitmapA, frameW, frameH).also { displayBitmapA = it }
+        val mpBmp = ensureBitmap(mediaPipeBitmap, frameW, frameH).also { mediaPipeBitmap = it }
+        Utils.matToBitmap(orientedRgbaMat, mpBmp)
+
+        val lmStartNs = SystemClock.elapsedRealtimeNanos()
+        val rawLandmarks = mediaPipeTracker.detectVideoFrame(mpBmp, nowMs)
+        landmarkMs = (SystemClock.elapsedRealtimeNanos() - lmStartNs) / 1_000_000f
+
+        if (rawLandmarks == null) {
+            activeModeLabel = "Đưa mặt vào khung hình"
+            return buildEmptyOutcome(activeModeLabel, activeBackendLabel, nowMs, landmarkMs)
+        }
+
+        val landmarks = (if (config.temporalSmoothing) {
+            landmarkSmoother.filter(rawLandmarks, nowMs)
         } else {
-            ensureBitmap(displayBitmapB, frameW, frameH).also { displayBitmapB = it }
+            rawLandmarks
+        }).clone()
+
+        // Compute oriented eye & mouth ellipses for analytical GPU Fragment Shader cutouts
+        val rightEyeEll = FaceAlignment.computeFeatureEllipse(
+            landmarks, 33, 133, 159, 145, camAspect, expandX = 1.25f, expandY = 1.65f
+        )
+        val leftEyeEll = FaceAlignment.computeFeatureEllipse(
+            landmarks, 362, 263, 386, 374, camAspect, expandX = 1.25f, expandY = 1.65f
+        )
+        val mouthEll = FaceAlignment.computeFeatureEllipse(
+            landmarks, 61, 291, 0, 17, camAspect, expandX = 1.12f, expandY = 1.25f
+        )
+
+        val srcMean = floatArrayOf(0.55f, 0.45f, 0.40f)
+        val srcStd = floatArrayOf(0.18f, 0.16f, 0.15f)
+        val dstMean = floatArrayOf(0.55f, 0.45f, 0.40f)
+        val dstStd = floatArrayOf(0.18f, 0.16f, 0.15f)
+
+        var useAiTexture = false
+        var affineTo128Uv: FloatArray? = null
+        var swapBytesCopy: ByteArray? = null
+
+        if (config.swapEnabled && target != null) {
+            Imgproc.cvtColor(orientedRgbaMat, workingRgbMat, Imgproc.COLOR_RGBA2RGB)
+
+            val kps5 = FaceAlignment.extractFiveKeypoints(landmarks, frameW, frameH)
+            val m128 = FaceAlignment.estimateSimilarityTransform(kps5, FaceAlignment.ARCFACE_DST_128)
+
+            if (m128 != null && FaceAlignment.isValidMatrix(m128)) {
+                val affineMat = FaceAlignment.toAffineMat(m128)
+                try {
+                    Imgproc.warpAffine(
+                        workingRgbMat,
+                        aligned128RgbMat,
+                        affineMat,
+                        Size(InSwapperEngine.INPUT_SIZE.toDouble(), InSwapperEngine.INPUT_SIZE.toDouble()),
+                        Imgproc.INTER_LINEAR,
+                        Core.BORDER_CONSTANT,
+                        Scalar(0.0, 0.0, 0.0)
+                    )
+                } finally {
+                    affineMat.release()
+                }
+
+                val canRunAi = inSwapperEngine.isReady && target.inSwapperLatent != null
+                if (config.swapMode == SwapMode.AI_INSWAPPER && canRunAi) {
+                    activeModeLabel = "AI InSwapper"
+                    activeBackendLabel = inSwapperEngine.activeBackendLabel
+
+                    val infStartNs = SystemClock.elapsedRealtimeNanos()
+                    val swappedOk = inSwapperEngine.swapAlignedFaceToBytes(
+                        targetAligned128Rgb = aligned128RgbMat,
+                        sourceLatent = target.inSwapperLatent!!
+                    )
+                    inferenceMs = (SystemClock.elapsedRealtimeNanos() - infStartNs) / 1_000_000f
+
+                    if (swappedOk) {
+                        // Compute fast color statistics directly on 128x128 input vs swapped output (<0.08ms!)
+                        FaceAlignment.computeCoreRgbStats(
+                            inSwapperEngine.outputRgbBytes,
+                            InSwapperEngine.INPUT_SIZE, InSwapperEngine.INPUT_SIZE,
+                            srcMean, srcStd
+                        )
+                        FaceAlignment.computeCoreRgbStats(
+                            inSwapperEngine.inputRgbBytes,
+                            InSwapperEngine.INPUT_SIZE, InSwapperEngine.INPUT_SIZE,
+                            dstMean, dstStd
+                        )
+
+                        val inv128 = 1.0f / InSwapperEngine.INPUT_SIZE.toFloat()
+                        affineTo128Uv = floatArrayOf(
+                            (m128[0] * frameW * inv128).toFloat(),
+                            (m128[1] * frameH * inv128).toFloat(),
+                            (m128[2] * inv128).toFloat(),
+                            (m128[3] * frameW * inv128).toFloat(),
+                            (m128[4] * frameH * inv128).toFloat(),
+                            (m128[5] * inv128).toFloat()
+                        )
+                        swapBytesCopy = inSwapperEngine.outputRgbBytes.clone()
+                        swapVersionCounter++
+                        useAiTexture = true
+                    }
+                } else if (target.meshLandmarks != null && target.delaunayTriangles != null) {
+                    activeModeLabel = if (config.swapMode == SwapMode.AI_INSWAPPER) {
+                        "Lưới 3D GPU (Chờ ONNX)"
+                    } else {
+                        "Lưới 3D GPU"
+                    }
+                    activeBackendLabel = "Adreno OpenGL ES 3.0"
+
+                    // Live camera face stats from aligned128 crop for GPU color match
+                    aligned128RgbMat.get(0, 0, inSwapperEngine.inputRgbBytes)
+                    FaceAlignment.computeCoreRgbStats(
+                        inSwapperEngine.inputRgbBytes,
+                        InSwapperEngine.INPUT_SIZE, InSwapperEngine.INPUT_SIZE,
+                        dstMean, dstStd
+                    )
+                    System.arraycopy(target.portraitMeanRgb, 0, srcMean, 0, 3)
+                    System.arraycopy(target.portraitStdRgb, 0, srcStd, 0, 3)
+                    useAiTexture = false
+                }
+            }
+        } else {
+            activeModeLabel = if (!config.swapEnabled) "Đang tắt đổi mặt" else "Chọn khuôn mặt đích"
         }
-        useBufferA = !useBufferA
-        Utils.matToBitmap(orientedRgbaMat, outBitmap)
 
-        // Update smooth telemetry stats
-        val totalMs = (SystemClock.elapsedRealtimeNanos() - frameStartNs) / 1_000_000f
-        val deltaMs = (nowMs - lastFrameTickMs).coerceAtLeast(1L)
-        val instantFps = if (lastFrameTickMs == 0L) 0f else (1000f / deltaMs).coerceIn(0f, 120f)
-        lastFrameTickMs = nowMs
+        // Update AI telemetry EMA
+        val deltaMs = (nowMs - lastAiTickMs).coerceAtLeast(1L)
+        val instAiFps = if (lastAiTickMs == 0L) 0f else (1000f / deltaMs).coerceIn(0f, 120f)
+        lastAiTickMs = nowMs
+        emaAiFps = if (emaAiFps == 0f) instAiFps else emaAiFps * 0.8f + instAiFps * 0.2f
+        emaLandmarkMs = emaLandmarkMs * 0.8f + landmarkMs * 0.2f
+        emaInferenceMs = emaInferenceMs * 0.8f + inferenceMs * 0.2f
 
-        val alpha = 0.2f
-        emaFps = if (emaFps == 0f) instantFps else emaFps * (1f - alpha) + instantFps * alpha
-        emaTotalMs = if (emaTotalMs == 0f) totalMs else emaTotalMs * (1f - alpha) + totalMs * alpha
-        emaLandmarkMs = emaLandmarkMs * (1f - alpha) + landmarkMs * alpha
-        emaInferenceMs = emaInferenceMs * (1f - alpha) + inferenceMs * alpha
-        emaBlendMs = emaBlendMs * (1f - alpha) + blendMs * alpha
+        val gpuFrame = GpuSwapFrameData(
+            faceDetected = true,
+            useAiSwapTexture = useAiTexture,
+            landmarks = landmarks,
+            affineTo128Uv = affineTo128Uv,
+            swap128Rgb = swapBytesCopy,
+            swap128Version = swapVersionCounter,
+            srcMeanRgb = srcMean,
+            srcStdRgb = srcStd,
+            dstMeanRgb = dstMean,
+            dstStdRgb = dstStd,
+            rightEyeEllipse = rightEyeEll,
+            leftEyeEllipse = leftEyeEll,
+            mouthEllipse = mouthEll,
+            portraitId = target?.profile?.id,
+            portraitRgbBytes = target?.portraitRgbBytes,
+            portraitWidth = target?.portraitWidth ?: 0,
+            portraitHeight = target?.portraitHeight ?: 0,
+            portraitLandmarks = target?.meshLandmarks,
+            delaunayTriangles = target?.delaunayTriangles,
+            timestampMs = nowMs
+        )
 
-        FrameOutput(
-            bitmap = outBitmap,
-            stats = TelemetryStats(
-                fps = emaFps,
-                totalFrameMs = emaTotalMs,
-                landmarkMs = emaLandmarkMs,
-                inferenceMs = emaInferenceMs,
-                blendMs = emaBlendMs,
-                faceDetected = faceDetected,
-                activeModeLabel = activeModeLabel,
-                activeBackendLabel = activeBackendLabel,
-                emapReady = inSwapperEngine.hasEmap,
-                frameWidth = frameW,
-                frameHeight = frameH
-            )
+        AiFrameOutcome(
+            gpuFrame = gpuFrame,
+            aiFps = emaAiFps,
+            landmarkMs = emaLandmarkMs,
+            inferenceMs = emaInferenceMs,
+            activeModeLabel = activeModeLabel,
+            activeBackendLabel = activeBackendLabel
+        )
+    }
+
+    private fun buildEmptyOutcome(
+        modeLabel: String,
+        backendLabel: String,
+        nowMs: Long,
+        landmarkMs: Float = 0f
+    ): AiFrameOutcome {
+        val empty = FloatArray(6)
+        val dummy = floatArrayOf(0.5f, 0.5f, 0.5f)
+        return AiFrameOutcome(
+            gpuFrame = GpuSwapFrameData(
+                faceDetected = false,
+                useAiSwapTexture = false,
+                landmarks = FloatArray(0),
+                affineTo128Uv = null,
+                swap128Rgb = null,
+                swap128Version = swapVersionCounter,
+                srcMeanRgb = dummy,
+                srcStdRgb = dummy,
+                dstMeanRgb = dummy,
+                dstStdRgb = dummy,
+                rightEyeEllipse = empty,
+                leftEyeEllipse = empty,
+                mouthEllipse = empty,
+                portraitId = null,
+                portraitRgbBytes = null,
+                portraitWidth = 0,
+                portraitHeight = 0,
+                portraitLandmarks = null,
+                delaunayTriangles = null,
+                timestampMs = nowMs
+            ),
+            aiFps = emaAiFps,
+            landmarkMs = landmarkMs,
+            inferenceMs = 0f,
+            activeModeLabel = modeLabel,
+            activeBackendLabel = backendLabel
         )
     }
 
@@ -411,18 +480,11 @@ class FaceSwapPipeline(context: Context) {
         mediaPipeTracker.close()
         arcFaceRecognizer.close()
         inSwapperEngine.close()
-        blender.release()
-        meshWarpEngine.release()
         rawRgbaMat.release()
         orientedRgbaMat.release()
         workingRgbMat.release()
         aligned128RgbMat.release()
-        swapped128RgbMat.release()
         mediaPipeBitmap?.recycle()
-        displayBitmapA?.recycle()
-        displayBitmapB?.recycle()
         mediaPipeBitmap = null
-        displayBitmapA = null
-        displayBitmapB = null
     }
 }

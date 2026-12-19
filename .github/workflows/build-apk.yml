@@ -1,10 +1,8 @@
-name: Build LiveSwap AI APK
+name: Build LiveSwap AI APK (GPU/QNN)
 
 on:
   push:
-    branches: [ main, master ]
   pull_request:
-    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
@@ -32,5 +30,5 @@ jobs:
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: LiveSwapAI-debug-apk
+          name: LiveSwapAI-GPU-debug-apk
           path: app/build/outputs/apk/debug/*.apk

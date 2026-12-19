@@ -44,16 +44,12 @@ import com.liveswap.ai.model.SwapMode
 import com.liveswap.ai.ui.theme.StudioColors
 import kotlin.math.roundToInt
 
-/**
- * Translucent floating tuning drawer overlaid on the lower half of the camera preview
- * so users observe live color, feathering, brightness, opacity, and eye/mouth masking
- * changes immediately while dragging sliders.
- */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TuningControlPanel(
     config: SwapConfig,
     inSwapperReady: Boolean,
+    activeBackendLabel: String,
     onUpdateConfig: ((SwapConfig) -> SwapConfig) -> Unit,
     onSelectMode: (SwapMode) -> Unit,
     onResetDefaults: () -> Unit,
@@ -63,7 +59,7 @@ fun TuningControlPanel(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(max = 430.dp)
+            .heightIn(max = 450.dp)
             .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
             .background(StudioColors.SurfaceGlass)
             .border(
@@ -73,17 +69,16 @@ fun TuningControlPanel(
             )
             .padding(horizontal = 18.dp, vertical = 14.dp)
     ) {
-        // Header row
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = "Tinh chỉnh thời gian thực",
+                text = "Tinh chỉnh GPU & AI thời gian thực",
                 color = StudioColors.TextPrimary,
                 fontWeight = FontWeight.Bold,
-                fontSize = 16.sp
+                fontSize = 15.5.sp
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onResetDefaults, modifier = Modifier.size(36.dp)) {
@@ -111,8 +106,7 @@ fun TuningControlPanel(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // 1. Swap Mode selector
-            SectionTitle("Chế độ thay mặt & biểu cảm")
+            SectionTitle("Chế độ thay mặt (OpenGL ES 3.0 GPU)")
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -148,7 +142,6 @@ fun TuningControlPanel(
                 }
             }
 
-            // 2. Eye / Mouth preservation & helper toggles
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -175,7 +168,7 @@ fun TuningControlPanel(
                     onClick = { onUpdateConfig { it.copy(mirrorFrontCamera = !it.mirrorFrontCamera) } }
                 )
                 StudioToggleChip(
-                    label = "Hiện lưới điểm",
+                    label = "Lưới điểm GPU",
                     selected = config.showLandmarksOverlay,
                     onClick = { onUpdateConfig { it.copy(showLandmarksOverlay = !it.showLandmarksOverlay) } }
                 )
@@ -183,11 +176,10 @@ fun TuningControlPanel(
 
             HorizontalDivider(color = StudioColors.BorderSubtle)
 
-            // 3. Real-time color, feather, brightness, blend & sharpen sliders
-            SectionTitle("Màu sắc, viền & hòa trộn (OpenCV)")
+            SectionTitle("Shader hòa trộn thời gian thực (< 1 ms GPU)")
 
             TuningSliderRow(
-                label = "Khớp màu da (CIE Lab)",
+                label = "Khớp màu da & ánh sáng",
                 valueText = "${(config.colorMatchStrength * 100).roundToInt()}%",
                 value = config.colorMatchStrength,
                 valueRange = 0f..1f,
@@ -215,7 +207,7 @@ fun TuningControlPanel(
                 onValueChange = { v -> onUpdateConfig { it.copy(blendOpacity = v) } }
             )
             TuningSliderRow(
-                label = "Độ sắc nét (Unsharp)",
+                label = "Độ sắc nét (GPU Unsharp)",
                 valueText = "${(config.sharpenStrength * 100).roundToInt()}%",
                 value = config.sharpenStrength,
                 valueRange = 0f..1f,
@@ -224,18 +216,17 @@ fun TuningControlPanel(
 
             HorizontalDivider(color = StudioColors.BorderSubtle)
 
-            // 4. Hardware acceleration & capture resolution
-            SectionTitle("Hiệu năng ONNX Runtime & Camera")
+            SectionTitle("Phần cứng tăng tốc AI (Đang chạy: $activeBackendLabel)")
 
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 ExecutionBackend.entries.forEach { backend ->
                     val selected = config.backend == backend
                     Box(
                         modifier = Modifier
-                            .weight(1f)
                             .clip(RoundedCornerShape(10.dp))
                             .background(
                                 if (selected) StudioColors.AmberAccent.copy(alpha = 0.22f)
@@ -247,20 +238,27 @@ fun TuningControlPanel(
                                 RoundedCornerShape(10.dp)
                             )
                             .clickable { onUpdateConfig { it.copy(backend = backend) } }
-                            .padding(vertical = 8.dp, horizontal = 6.dp),
+                            .padding(vertical = 8.dp, horizontal = 12.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = backend.label,
-                            color = if (selected) StudioColors.AmberAccent else StudioColors.TextPrimary,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1
-                        )
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = backend.label,
+                                color = if (selected) StudioColors.AmberAccent else StudioColors.TextPrimary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = backend.subtitleVi,
+                                color = StudioColors.TextSecondary,
+                                fontSize = 9.5.sp
+                            )
+                        }
                     }
                 }
             }
 
+            SectionTitle("Độ phân giải luồng theo dõi AI (Preview luôn chạy HD 60 FPS)")
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -281,14 +279,15 @@ fun TuningControlPanel(
                                 RoundedCornerShape(10.dp)
                             )
                             .clickable { onUpdateConfig { it.copy(resolution = res) } }
-                            .padding(vertical = 8.dp, horizontal = 8.dp),
+                            .padding(vertical = 8.dp, horizontal = 6.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = res.label,
                             color = if (selected) StudioColors.CyanAccent else StudioColors.TextPrimary,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1
                         )
                     }
                 }

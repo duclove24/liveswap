@@ -3,7 +3,6 @@ package com.liveswap.ai.ui.components
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -53,16 +52,14 @@ import com.liveswap.ai.model.ModelInstallState
 import com.liveswap.ai.model.ModelStatus
 import com.liveswap.ai.ui.theme.StudioColors
 
-/**
- * On-device AI Model Manager sheet allowing users to download or sideload local
- * MediaPipe, InsightFace ArcFace, and InSwapper 128 ONNX models directly onto the phone.
- */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ModelManagerSheet(
     statuses: Map<ModelId, ModelStatus>,
     emapReady: Boolean,
     openCvReady: Boolean,
+    activeBackendLabel: String,
+    mediaPipeDelegate: String,
     onDownload: (ModelId) -> Unit,
     onCancelDownload: (ModelId) -> Unit,
     onImportLocal: (ModelId) -> Unit,
@@ -93,13 +90,13 @@ fun ModelManagerSheet(
             ) {
                 Column {
                     Text(
-                        text = "Quản lý Model AI (On-Device)",
+                        text = "Quản lý Model AI (GPU / QNN)",
                         fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
                         color = StudioColors.TextPrimary
                     )
                     Text(
-                        text = "100% chạy trực tiếp trên điện thoại · Không dùng Cloud API",
+                        text = "100% chạy trực tiếp trên Adreno GPU & Hexagon NPU",
                         fontSize = 12.sp,
                         color = StudioColors.TextSecondary
                     )
@@ -109,30 +106,38 @@ fun ModelManagerSheet(
                 }
             }
 
-            // Runtime readiness summary
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
                     .background(StudioColors.SurfaceElevated)
                     .padding(12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "MediaPipe: $mediaPipeDelegate · OpenCV: ${if (openCvReady) "OK" else "Lỗi"}",
+                        color = StudioColors.EmeraldReady,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "emap: ${if (emapReady) "Sẵn sàng" else "Tự trích"}",
+                        color = if (emapReady) StudioColors.EmeraldReady else StudioColors.TextSecondary,
+                        fontSize = 11.5.sp
+                    )
+                }
                 Text(
-                    text = "OpenCV Native: ${if (openCvReady) "Sẵn sàng" else "Lỗi"}",
-                    color = if (openCvReady) StudioColors.EmeraldReady else StudioColors.RoseAlert,
-                    fontSize = 12.sp,
+                    text = "ONNX Accelerator: $activeBackendLabel",
+                    color = StudioColors.CyanAccent,
+                    fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold
-                )
-                Text(
-                    text = "Ma trận emap: ${if (emapReady) "Đã trích xuất" else "Tự trích từ InSwapper"}",
-                    color = if (emapReady) StudioColors.EmeraldReady else StudioColors.TextSecondary,
-                    fontSize = 12.sp
                 )
             }
 
-            // Each AI model card
             ModelId.entries.forEach { modelId ->
                 val status = statuses[modelId] ?: ModelStatus(modelId)
                 ModelItemCard(
@@ -145,7 +150,6 @@ fun ModelManagerSheet(
                 )
             }
 
-            // Explicit Non-Commercial License Notice
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -165,7 +169,7 @@ fun ModelManagerSheet(
                 )
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    text = "Lưu ý giấy phép: Trọng số InsightFace (w600k_r50) và InSwapper 128 có giới hạn sử dụng phi thương mại (chỉ dành cho nghiên cứu / thử nghiệm cá nhân). Miễn phí tải xuống không đồng nghĩa được sử dụng thương mại. Bạn cũng có thể tải sẵn file về bộ nhớ máy rồi bấm \"Nhập file\".",
+                    text = "Lưu ý giấy phép: Trọng số InsightFace (w600k_r50) và InSwapper 128 có giới hạn sử dụng phi thương mại (nghiên cứu / thử nghiệm cá nhân). Miễn phí tải xuống không đồng nghĩa được sử dụng thương mại. Nên dùng bản FP16 (~277 MB) để đạt tốc độ cao nhất trên GPU Adreno / NPU Hexagon.",
                     color = StudioColors.TextPrimary,
                     fontSize = 11.5.sp,
                     lineHeight = 16.sp
@@ -252,7 +256,6 @@ private fun ModelItemCard(
             fontSize = 11.sp
         )
 
-        // Status / Progress
         if (status.state == ModelInstallState.DOWNLOADING || status.state == ModelInstallState.IMPORTING) {
             if (status.progress > 0f && status.state == ModelInstallState.DOWNLOADING) {
                 LinearProgressIndicator(
@@ -317,7 +320,6 @@ private fun ModelItemCard(
             }
         }
 
-        // Action Buttons
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),

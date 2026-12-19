@@ -1,5 +1,6 @@
 package com.liveswap.ai.ui
 
+import android.graphics.SurfaceTexture
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -56,14 +57,16 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.liveswap.ai.camera.CameraController
+import com.liveswap.ai.gpu.GpuFaceSwapRenderer
 import com.liveswap.ai.model.ModelId
 import com.liveswap.ai.model.SwapMode
-import com.liveswap.ai.ui.components.LiveCameraCanvas
+import com.liveswap.ai.ui.components.LiveCameraGlView
 import com.liveswap.ai.ui.components.ModelManagerSheet
 import com.liveswap.ai.ui.components.TargetFaceStrip
 import com.liveswap.ai.ui.components.TuningControlPanel
 import com.liveswap.ai.ui.theme.StudioColors
 import kotlinx.coroutines.delay
+import java.util.Locale
 import kotlin.math.roundToInt
 
 @Composable
@@ -75,24 +78,41 @@ fun LiveSwapScreen(
     onPickLocalModelFile: (ModelId) -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val liveFrame by viewModel.liveFrame.collectAsStateWithLifecycle()
     val modelStatuses by viewModel.modelStatuses.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val cameraController = remember { CameraController(context) }
 
-    var showDetailedLatency by remember { mutableStateOf(false) }
+    var glRenderer by remember { mutableStateOf<GpuFaceSwapRenderer?>(null) }
+    var glSurfaceTexture by remember { mutableStateOf<SurfaceTexture?>(null) }
+    var showDetailedLatency by remember { mutableStateOf(true) }
 
-    // Bind / re-bind CameraX whenever permission, lens facing, or capture resolution changes
-    LaunchedEffect(hasCameraPermission, uiState.config.useFrontCamera, uiState.config.resolution) {
-        if (hasCameraPermission) {
+    // Push config updates immediately into OpenGL ES 3.0 GPU uniforms (<0.5ms live response)
+    LaunchedEffect(uiState.config, glRenderer) {
+        glRenderer?.updateConfig(uiState.config)
+    }
+
+    // Bind dual CameraX streams once BOTH camera permission AND GPU SurfaceTexture are ready
+    LaunchedEffect(
+        hasCameraPermission,
+        glSurfaceTexture,
+        uiState.config.useFrontCamera,
+        uiState.config.resolution
+    ) {
+        val st = glSurfaceTexture
+        if (hasCameraPermission && st != null) {
             cameraController.startCamera(
                 lifecycleOwner = lifecycleOwner,
+                surfaceTexture = st,
                 useFrontCamera = uiState.config.useFrontCamera,
                 resolution = uiState.config.resolution,
-                onFrameAvailable = { bmp, rot, isFront ->
-                    viewModel.onCameraFrame(bmp, rot, isFront)
+                onPreviewGeometry = { portraitW, portraitH, isFront ->
+                    glRenderer?.updateCameraGeometry(portraitW, portraitH, isFront)
+                },
+                onAnalysisFrame = { bmp, rot, isFront ->
+                    val gpuData = viewModel.processAnalysisFrameForGpu(bmp, rot, isFront)
+                    glRenderer?.submitSwapFrame(gpuData)
                 },
                 onError = { msg -> viewModel.reportError(msg) }
             )
@@ -105,7 +125,6 @@ fun LiveSwapScreen(
         }
     }
 
-    // Auto-dismiss transient status banners after 4 seconds
     LaunchedEffect(uiState.statusBanner) {
         if (uiState.statusBanner != null) {
             delay(4000L)
@@ -121,14 +140,25 @@ fun LiveSwapScreen(
         if (!hasCameraPermission) {
             CameraPermissionPrompt(onRequestCameraPermission = onRequestCameraPermission)
         } else {
-            // 1. Live full-bleed real-time camera face-swap canvas
-            LiveCameraCanvas(frameState = liveFrame)
+            // 1. Full-bleed 60 FPS OpenGL ES 3.0 GPU Camera + Face Swap Surface
+            LiveCameraGlView(
+                onRendererReady = { renderer ->
+                    glRenderer = renderer
+                    renderer.updateConfig(uiState.config)
+                },
+                onSurfaceTextureReady = { st ->
+                    glSurfaceTexture = st
+                },
+                onGpuMetrics = { fps, compMs ->
+                    viewModel.onGpuRenderMetrics(fps, compMs)
+                }
+            )
 
-            // Subtle top & bottom scrim gradients for crisp HUD legibility
+            // Subtle top & bottom gradient scrims
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(130.dp)
+                    .height(135.dp)
                     .align(Alignment.TopCenter)
                     .background(
                         Brush.verticalGradient(
@@ -139,16 +169,16 @@ fun LiveSwapScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(250.dp)
+                    .height(255.dp)
                     .align(Alignment.BottomCenter)
                     .background(
                         Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f))
+                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.84f))
                         )
                     )
             )
 
-            // 2. Top Studio Bar: Telemetry HUD (left) + Model Manager / Split Compare / Flip Camera (right)
+            // 2. Top Studio Bar: Live GPU + QNN Telemetry HUD & Quick Controls
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -158,7 +188,6 @@ fun LiveSwapScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.Top
             ) {
-                // Telemetry Pill (tap to toggle detailed ms breakdown)
                 Column(
                     modifier = Modifier
                         .clip(RoundedCornerShape(14.dp))
@@ -167,9 +196,10 @@ fun LiveSwapScreen(
                         .clickable { showDetailedLatency = !showDetailedLatency }
                         .padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
+                    val t = uiState.telemetry
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         val dotColor = when {
-                            uiState.telemetry.faceDetected -> StudioColors.EmeraldReady
+                            t.faceDetected -> StudioColors.EmeraldReady
                             uiState.mediaPipeReady -> StudioColors.AmberAccent
                             else -> StudioColors.RoseAlert
                         }
@@ -181,14 +211,14 @@ fun LiveSwapScreen(
                         )
                         Spacer(Modifier.width(7.dp))
                         Text(
-                            text = "${uiState.telemetry.fps.roundToInt()} FPS",
+                            text = "${t.renderFps.roundToInt()} FPS",
                             color = StudioColors.CyanAccent,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.ExtraBold
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = uiState.telemetry.activeModeLabel,
+                            text = t.activeModeLabel,
                             color = StudioColors.TextPrimary,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium
@@ -196,34 +226,37 @@ fun LiveSwapScreen(
                     }
 
                     if (showDetailedLatency) {
-                        Spacer(Modifier.height(4.dp))
-                        val t = uiState.telemetry
+                        Spacer(Modifier.height(3.dp))
+                        val glMsStr = String.format(Locale.US, "%.1f", t.gpuCompositeMs)
                         Text(
-                            text = "MP ${t.landmarkMs.roundToInt()}ms · AI ${t.inferenceMs.roundToInt()}ms · CV ${t.blendMs.roundToInt()}ms · ${t.activeBackendLabel}",
+                            text = "AI ${t.aiFps.roundToInt()}fps (${t.inferenceMs.roundToInt()}ms) · MP ${t.landmarkMs.roundToInt()}ms · GL ${glMsStr}ms",
                             color = StudioColors.TextSecondary,
-                            fontSize = 10.5.sp
+                            fontSize = 10.sp
+                        )
+                        Text(
+                            text = "GPU/NPU: ${t.activeBackendLabel}",
+                            color = StudioColors.AmberAccent,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
                 }
 
-                // Top-Right Action Icons
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     val allAiReady = uiState.mediaPipeReady && uiState.arcFaceReady && uiState.inSwapperReady
-                    Box {
-                        TopGlassIconButton(
-                            onClick = { viewModel.setShowModelSheet(true) },
-                            active = !allAiReady
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Memory,
-                                contentDescription = "Quản lý Model AI",
-                                tint = if (allAiReady) StudioColors.EmeraldReady else StudioColors.AmberAccent,
-                                modifier = Modifier.size(21.dp)
-                            )
-                        }
+                    TopGlassIconButton(
+                        onClick = { viewModel.setShowModelSheet(true) },
+                        active = !allAiReady
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Memory,
+                            contentDescription = "Quản lý Model AI",
+                            tint = if (allAiReady) StudioColors.EmeraldReady else StudioColors.AmberAccent,
+                            modifier = Modifier.size(21.dp)
+                        )
                     }
 
                     TopGlassIconButton(
@@ -252,7 +285,7 @@ fun LiveSwapScreen(
                 }
             }
 
-            // Transient toast / status banner
+            // Status Banner
             AnimatedVisibility(
                 visible = uiState.statusBanner != null,
                 enter = fadeIn(),
@@ -260,7 +293,7 @@ fun LiveSwapScreen(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
-                    .padding(top = 68.dp, start = 20.dp, end = 20.dp)
+                    .padding(top = 86.dp, start = 20.dp, end = 20.dp)
             ) {
                 uiState.statusBanner?.let { msg ->
                     Box(
@@ -281,7 +314,6 @@ fun LiveSwapScreen(
                 }
             }
 
-            // Engine loading indicator
             if (uiState.isInitializingEngine) {
                 Box(
                     modifier = Modifier
@@ -298,7 +330,7 @@ fun LiveSwapScreen(
                         )
                         Spacer(Modifier.width(12.dp))
                         Text(
-                            text = "Đang nạp ONNX / MediaPipe...",
+                            text = "Đang nạp QNN GPU/NPU & MediaPipe...",
                             color = StudioColors.TextPrimary,
                             fontSize = 13.sp
                         )
@@ -306,7 +338,7 @@ fun LiveSwapScreen(
                 }
             }
 
-            // 3. Bottom Area: either Tuning Control Panel OR Target Face Carousel + Capture Controls
+            // 3. Bottom Area: Target Face Carousel + Capture Controls OR Translucent Tuning Drawer
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -324,7 +356,6 @@ fun LiveSwapScreen(
                             .padding(bottom = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
-                        // Instant Target Face Switcher Strip
                         TargetFaceStrip(
                             profiles = uiState.targetFaces,
                             selectedFaceId = uiState.selectedFaceId,
@@ -336,7 +367,6 @@ fun LiveSwapScreen(
                             onDeleteFace = { viewModel.deleteTargetFace(it) }
                         )
 
-                        // Bottom Studio Action Bar
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -344,7 +374,6 @@ fun LiveSwapScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            // Tuning Sliders Button
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 modifier = Modifier.clickable { viewModel.setShowTuningPanel(true) }
@@ -368,7 +397,7 @@ fun LiveSwapScreen(
                                 Text("Tinh chỉnh", color = StudioColors.TextPrimary, fontSize = 11.sp)
                             }
 
-                            // Capture Photo Shutter Button
+                            // Capture exact GPU framebuffer snapshot
                             Box(
                                 modifier = Modifier
                                     .size(74.dp)
@@ -377,18 +406,21 @@ fun LiveSwapScreen(
                                     .padding(6.dp)
                                     .clip(CircleShape)
                                     .background(StudioColors.CyanAccent)
-                                    .clickable { viewModel.captureSnapshotToGallery() },
+                                    .clickable {
+                                        glRenderer?.requestSnapshot { bmp ->
+                                            viewModel.saveGpuSnapshotToGallery(bmp)
+                                        }
+                                    },
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.CameraAlt,
-                                    contentDescription = "Chụp ảnh kết quả",
+                                    contentDescription = "Chụp ảnh",
                                     tint = Color(0xFF031419),
                                     modifier = Modifier.size(28.dp)
                                 )
                             }
 
-                            // Quick Switch AI InSwapper <-> 3D Mesh Warp
                             val nextMode = if (uiState.config.swapMode == SwapMode.AI_INSWAPPER) {
                                 SwapMode.MESH_3D_WARP
                             } else {
@@ -422,7 +454,7 @@ fun LiveSwapScreen(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.AutoAwesome,
-                                        contentDescription = "Đổi chế độ AI / Lưới 3D",
+                                        contentDescription = "Đổi chế độ AI / Lưới 3D GPU",
                                         tint = if (uiState.config.swapMode == SwapMode.AI_INSWAPPER) {
                                             StudioColors.CyanAccent
                                         } else {
@@ -442,7 +474,6 @@ fun LiveSwapScreen(
                     }
                 }
 
-                // Translucent Live Tuning Drawer
                 AnimatedVisibility(
                     visible = uiState.showTuningPanel,
                     enter = slideInVertically { it } + fadeIn(),
@@ -451,6 +482,7 @@ fun LiveSwapScreen(
                     TuningControlPanel(
                         config = uiState.config,
                         inSwapperReady = uiState.inSwapperReady,
+                        activeBackendLabel = uiState.telemetry.activeBackendLabel,
                         onUpdateConfig = { viewModel.updateConfig(it) },
                         onSelectMode = { viewModel.setSwapMode(it) },
                         onResetDefaults = { viewModel.resetSlidersToDefault() },
@@ -460,12 +492,13 @@ fun LiveSwapScreen(
             }
         }
 
-        // 4. Model Manager Bottom Sheet
         if (uiState.showModelSheet) {
             ModelManagerSheet(
                 statuses = modelStatuses,
                 emapReady = uiState.telemetry.emapReady || uiState.inSwapperReady,
                 openCvReady = uiState.openCvReady,
+                activeBackendLabel = uiState.telemetry.activeBackendLabel,
+                mediaPipeDelegate = uiState.telemetry.mediaPipeDelegate,
                 onDownload = { viewModel.downloadModel(it) },
                 onCancelDownload = { viewModel.cancelModelDownload(it) },
                 onImportLocal = onPickLocalModelFile,
@@ -509,14 +542,14 @@ private fun CameraPermissionPrompt(onRequestCameraPermission: () -> Unit) {
         verticalArrangement = Arrangement.Center
     ) {
         Text(
-            text = "LiveSwap AI",
+            text = "LiveSwap AI (GPU)",
             color = StudioColors.CyanAccent,
             fontSize = 26.sp,
             fontWeight = FontWeight.ExtraBold
         )
         Spacer(Modifier.height(12.dp))
         Text(
-            text = "Ứng dụng cần quyền truy cập Camera để theo dõi khuôn mặt và thay khuôn mặt thời gian thực trực tiếp trên thiết bị (100% offline).",
+            text = "Ứng dụng cần quyền Camera để chạy thay khuôn mặt thời gian thực bằng GPU Adreno & Hexagon NPU trực tiếp trên thiết bị (100% offline).",
             color = StudioColors.TextSecondary,
             fontSize = 14.sp,
             textAlign = TextAlign.Center,

@@ -14,7 +14,7 @@ import com.liveswap.ai.LiveSwapApp
 import com.liveswap.ai.ai.FaceSwapPipeline
 import com.liveswap.ai.data.ModelManager
 import com.liveswap.ai.data.TargetFaceRepository
-import com.liveswap.ai.model.AnalysisResolution
+import com.liveswap.ai.gpu.GpuSwapFrameData
 import com.liveswap.ai.model.ExecutionBackend
 import com.liveswap.ai.model.ModelId
 import com.liveswap.ai.model.ModelStatus
@@ -34,11 +34,6 @@ import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-
-data class LiveFrameState(
-    val bitmap: Bitmap? = null,
-    val frameVersion: Long = 0L
-)
 
 data class LiveSwapUiState(
     val config: SwapConfig = SwapConfig(),
@@ -69,13 +64,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(LiveSwapUiState())
     val uiState: StateFlow<LiveSwapUiState> = _uiState.asStateFlow()
 
-    private val _liveFrame = MutableStateFlow(LiveFrameState())
-    val liveFrame: StateFlow<LiveFrameState> = _liveFrame.asStateFlow()
-
     val modelStatuses: StateFlow<Map<ModelId, ModelStatus>> = modelManager.statuses
-
-    @Volatile
-    private var latestSnapshotBitmap: Bitmap? = null
 
     init {
         initializeEverything()
@@ -96,15 +85,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
 
-            // Auto-select the most recently imported portrait so camera swap works immediately
             if (savedProfiles.isNotEmpty()) {
                 selectTargetFace(savedProfiles.first().id)
             } else if (!pipeline.isMediaPipeReady) {
-                // Prompt user nicely on first launch to install MediaPipe & ONNX models
                 _uiState.update {
                     it.copy(
                         showModelSheet = true,
-                        statusBanner = "Hãy tải hoặc nhập model AI để bắt đầu thay khuôn mặt thời gian thực."
+                        statusBanner = "Hãy tải hoặc nhập model AI để chạy tăng tốc GPU/NPU."
                     )
                 }
             }
@@ -133,34 +120,65 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 mediaPipeReady = pipeline.isMediaPipeReady,
                 arcFaceReady = pipeline.isArcFaceReady,
-                inSwapperReady = pipeline.isInSwapperReady
+                inSwapperReady = pipeline.isInSwapperReady,
+                telemetry = it.telemetry.copy(
+                    mediaPipeDelegate = pipeline.mediaPipeTracker.activeDelegateLabel,
+                    activeBackendLabel = pipeline.inSwapperEngine.activeBackendLabel,
+                    emapReady = pipeline.inSwapperEngine.hasEmap
+                )
             )
         }
     }
 
     /**
-     * Entry point called directly from CameraX's dedicated single-thread analysis executor.
+     * Runs on CameraX's background AI worker thread (decoupled from the 60 FPS GPU camera preview).
+     * Returns [GpuSwapFrameData] ready to hand directly to OpenGL ES 3.0.
      */
-    fun onCameraFrame(rawBitmap: Bitmap, rotationDegrees: Int, isFrontLens: Boolean) {
+    fun processAnalysisFrameForGpu(
+        rawBitmap: Bitmap,
+        rotationDegrees: Int,
+        isFrontLens: Boolean
+    ): GpuSwapFrameData {
         val currentConfig = _uiState.value.config
         val shouldMirror = isFrontLens && currentConfig.mirrorFrontCamera
 
-        val result = pipeline.processCameraFrame(
+        val outcome = pipeline.analyzeCameraFrameForGpu(
             rawCameraBitmap = rawBitmap,
             rotationDegrees = rotationDegrees,
             mirrorHorizontally = shouldMirror,
             config = currentConfig
         )
 
-        latestSnapshotBitmap = result.bitmap
-        _liveFrame.value = LiveFrameState(
-            bitmap = result.bitmap,
-            frameVersion = _liveFrame.value.frameVersion + 1L
-        )
-        _uiState.update { it.copy(telemetry = result.stats) }
+        _uiState.update { state ->
+            state.copy(
+                telemetry = state.telemetry.copy(
+                    aiFps = outcome.aiFps,
+                    landmarkMs = outcome.landmarkMs,
+                    inferenceMs = outcome.inferenceMs,
+                    faceDetected = outcome.gpuFrame.faceDetected,
+                    activeModeLabel = outcome.activeModeLabel,
+                    activeBackendLabel = outcome.activeBackendLabel,
+                    mediaPipeDelegate = pipeline.mediaPipeTracker.activeDelegateLabel,
+                    emapReady = pipeline.inSwapperEngine.hasEmap
+                )
+            )
+        }
+
+        return outcome.gpuFrame
     }
 
-    // ---- Config & Real-Time Tuning Actions ----
+    fun onGpuRenderMetrics(renderFps: Float, compositeMs: Float) {
+        _uiState.update { state ->
+            state.copy(
+                telemetry = state.telemetry.copy(
+                    renderFps = renderFps,
+                    gpuCompositeMs = compositeMs
+                )
+            )
+        }
+    }
+
+    // ---- Config & Real-Time GPU Shader Controls ----
 
     fun updateConfig(transform: (SwapConfig) -> SwapConfig) {
         val previous = _uiState.value.config
@@ -180,7 +198,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setSwapMode(mode: SwapMode) {
         if (mode == SwapMode.AI_INSWAPPER && !pipeline.isInSwapperReady) {
-            postBanner("Chưa có đủ model ONNX (ArcFace + InSwapper). Mở Quản lý Model để tải hoặc nhập file.")
+            postBanner("Chưa đủ model ONNX (ArcFace + InSwapper). Mở Quản lý Model để tải bản FP16.")
         }
         updateConfig { it.copy(swapMode = mode) }
     }
@@ -188,7 +206,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleSwapEnabled() = updateConfig { it.copy(swapEnabled = !it.swapEnabled) }
     fun flipCamera() = updateConfig { it.copy(useFrontCamera = !it.useFrontCamera) }
     fun toggleSplitComparison() = updateConfig { it.copy(splitComparison = !it.splitComparison) }
-    fun setResolution(res: AnalysisResolution) = updateConfig { it.copy(resolution = res) }
 
     fun resetSlidersToDefault() {
         updateConfig {
@@ -197,7 +214,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 maskFeather = 0.55f,
                 brightnessOffset = 0.0f,
                 blendOpacity = 1.0f,
-                sharpenStrength = 0.25f,
+                sharpenStrength = 0.30f,
                 keepRealEyes = false,
                 keepRealMouth = false
             )
@@ -236,19 +253,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             syncEngineFlags()
             _uiState.update { it.copy(isInitializingEngine = false) }
             result.onSuccess { active ->
-                postBanner("Đã chuyển ONNX backend sang $active")
+                postBanner("Đã nạp AI InSwapper trên phần cứng: $active")
             }.onFailure { err ->
-                postBanner("Lỗi đổi backend: ${err.localizedMessage}")
+                postBanner("Lỗi chuyển backend: ${err.localizedMessage}")
             }
         }
     }
 
-    // ---- Target Face Library Actions ----
+    // ---- Target Face Library ----
 
     fun importTargetFaceFromUri(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             if (!pipeline.isMediaPipeReady) {
-                postBanner("Cần tải MediaPipe Face Landmarker (~3.7 MB) trước khi thêm ảnh khuôn mặt.")
+                postBanner("Cần tải MediaPipe Face Landmarker (~3.7 MB) trước khi thêm ảnh mẫu.")
                 _uiState.update { it.copy(showModelSheet = true) }
                 return@launch
             }
@@ -273,9 +290,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 val suffix = if (loaded.inSwapperLatent != null) {
-                    "Đã trích xuất vector AI InSwapper sẵn sàng!"
+                    "Vector AI QNN GPU/NPU sẵn sàng!"
                 } else {
-                    "Đã sẵn sàng cho Lưới 3D (cài thêm ArcFace & InSwapper để bật AI chân thực)."
+                    "Sẵn sàng chạy Lưới 3D GPU 60 FPS!"
                 }
                 postBanner("Đã thêm ${loaded.profile.displayName}. $suffix")
             }.onFailure { err ->
@@ -297,16 +314,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val loaded = faceRepository.loadTargetFace(profile, pipeline)
             if (loaded != null) {
                 pipeline.setActiveTargetFace(loaded)
-                val refreshedList = faceRepository.getAllProfiles()
                 _uiState.update {
                     it.copy(
-                        targetFaces = refreshedList,
+                        targetFaces = faceRepository.getAllProfiles(),
                         selectedFaceId = profileId,
                         config = it.config.copy(swapEnabled = true)
                     )
                 }
             } else {
-                postBanner("Không thể tải dữ liệu khuôn mặt ${profile.displayName}")
+                postBanner("Không thể tải khuôn mặt ${profile.displayName}")
             }
         }
     }
@@ -315,9 +331,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val remaining = faceRepository.deleteProfile(profileId)
             val wasSelected = _uiState.value.selectedFaceId == profileId
-            if (wasSelected) {
-                pipeline.setActiveTargetFace(null)
-            }
+            if (wasSelected) pipeline.setActiveTargetFace(null)
             _uiState.update {
                 it.copy(
                     targetFaces = remaining,
@@ -330,33 +344,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ---- Model Manager Actions ----
+    // ---- Model Manager ----
 
     fun downloadModel(id: ModelId) {
         viewModelScope.launch(Dispatchers.IO) {
             val res = modelManager.downloadModel(id)
-            res.onSuccess { file ->
-                onModelInstalled(id, file)
-            }.onFailure { err ->
-                postBanner("Tải ${id.title} thất bại: ${err.localizedMessage}")
-            }
+            res.onSuccess { file -> onModelInstalled(id, file) }
+                .onFailure { err -> postBanner("Tải ${id.title} thất bại: ${err.localizedMessage}") }
         }
     }
 
     fun importLocalModel(id: ModelId, uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             val res = modelManager.importLocalModel(id, uri)
-            res.onSuccess { file ->
-                onModelInstalled(id, file)
-            }.onFailure { err ->
-                postBanner("Nhập ${id.title} thất bại: ${err.localizedMessage}")
-            }
+            res.onSuccess { file -> onModelInstalled(id, file) }
+                .onFailure { err -> postBanner("Nhập ${id.title} thất bại: ${err.localizedMessage}") }
         }
     }
 
-    fun cancelModelDownload(id: ModelId) {
-        modelManager.cancelDownload(id)
-    }
+    fun cancelModelDownload(id: ModelId) = modelManager.cancelDownload(id)
 
     fun deleteModel(id: ModelId) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -370,9 +376,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateModelUrl(id: ModelId, url: String) {
-        modelManager.updateCustomUrl(id, url)
-    }
+    fun updateModelUrl(id: ModelId, url: String) = modelManager.updateCustomUrl(id, url)
 
     private suspend fun onModelInstalled(id: ModelId, file: File) {
         _uiState.update { it.copy(isInitializingEngine = true) }
@@ -388,7 +392,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         syncEngineFlags()
 
-        // If a target face is currently selected, reload it so ArcFace embedding + emap latent get backfilled!
         val currentSelectedId = _uiState.value.selectedFaceId
         if (currentSelectedId != null && (id == ModelId.INSIGHTFACE_ARCFACE || id == ModelId.INSWAPPER_128)) {
             val profile = _uiState.value.targetFaces.find { it.id == currentSelectedId }
@@ -401,40 +404,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         _uiState.update { it.copy(isInitializingEngine = false) }
-        initResult.onSuccess {
-            postBanner("${id.title} đã nạp thành công và sẵn sàng chạy!")
+        initResult.onSuccess { info ->
+            val extra = if (info is String) " ($info)" else ""
+            postBanner("${id.title} sẵn sàng$extra!")
         }.onFailure { err ->
             postBanner("Đã lưu file nhưng lỗi khởi tạo ${id.title}: ${err.localizedMessage}")
         }
     }
 
-    // ---- Snapshot Capture ----
+    // ---- GPU Framebuffer Snapshot Saving ----
 
-    fun captureSnapshotToGallery() {
-        val currentBmp = latestSnapshotBitmap
-        if (currentBmp == null || currentBmp.isRecycled) {
-            postBanner("Chưa có khung hình camera để chụp.")
-            return
-        }
-        val copy = try {
-            currentBmp.copy(Bitmap.Config.ARGB_8888, false)
-        } catch (e: Exception) {
-            postBanner("Không thể sao chép khung hình.")
+    fun saveGpuSnapshotToGallery(bitmap: Bitmap?) {
+        if (bitmap == null || bitmap.isRecycled) {
+            postBanner("Không thể chụp khung hình GPU hiện tại.")
             return
         }
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val fileName = "LiveSwap_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.jpg"
-                saveBitmapToPictures(copy, fileName)
+                saveBitmapToPictures(bitmap, fileName)
                 withContext(Dispatchers.Main) {
-                    postBanner("Đã lưu ảnh vào Thư viện: Pictures/LiveSwapAI/$fileName")
+                    postBanner("Đã lưu ảnh vào Pictures/LiveSwapAI/$fileName")
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Failed saving snapshot", e)
+                Log.e(TAG, "Failed saving GPU snapshot", e)
                 postBanner("Lỗi lưu ảnh: ${e.localizedMessage}")
             } finally {
-                copy.recycle()
+                bitmap.recycle()
             }
         }
     }
@@ -462,8 +459,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
                 "LiveSwapAI"
             ).apply { mkdirs() }
-            val outFile = File(dir, fileName)
-            FileOutputStream(outFile).use { fos ->
+            FileOutputStream(File(dir, fileName)).use { fos ->
                 bitmap.compress(Bitmap.CompressFormat.JPEG, 95, fos)
             }
         }

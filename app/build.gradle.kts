@@ -12,11 +12,10 @@ android {
         applicationId = "com.liveswap.ai"
         minSdk = 28
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "2.0.0-gpu"
 
-        // Target modern 64-bit ARM devices (e.g., OnePlus Ace 5 / Snapdragon 8 Gen 3)
-        // plus armv7 fallback. Keeps APK size lean while bundling OpenCV + MediaPipe + ONNX Runtime.
+        // Target 64-bit Snapdragon ARM64 (OnePlus Ace 5 / Snapdragon 8 Gen 3)
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -54,7 +53,14 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
         jniLibs {
-            useLegacyPackaging = false
+            // REQUIRED for Qualcomm QNN (libQnnGpu.so / libQnnHtp.so) dlopen() on Android
+            useLegacyPackaging = true
+            pickFirsts += listOf(
+                "lib/arm64-v8a/libQnnHtp.so",
+                "lib/arm64-v8a/libQnnGpu.so",
+                "lib/arm64-v8a/libQnnSystem.so",
+                "lib/arm64-v8a/libQnnCpu.so"
+            )
         }
     }
 
@@ -86,8 +92,8 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.coil.compose)
 
-    // Core on-device AI & Computer Vision Stack
+    // Full GPU/NPU on-device AI stack: MediaPipe GPU + ONNX Runtime Qualcomm QNN + OpenCV
     implementation(libs.mediapipe.tasks.vision)
-    implementation(libs.onnxruntime.android)
+    implementation(libs.onnxruntime.android.qnn)
     implementation(libs.opencv.android)
 }

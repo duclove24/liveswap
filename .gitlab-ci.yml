@@ -1,0 +1,19 @@
+stages:
+  - build
+
+build_apk:
+  stage: build
+  image: ghcr.io/cirruslabs/android-sdk:35
+  variables:
+    GRADLE_USER_HOME: "$CI_PROJECT_DIR/.gradle"
+  before_script:
+    - curl -sSL https://services.gradle.org/distributions/gradle-8.10.2-bin.zip -o /tmp/gradle.zip
+    - unzip -q /tmp/gradle.zip -d /opt
+    - export PATH="/opt/gradle-8.10.2/bin:$PATH"
+  script:
+    - /opt/gradle-8.10.2/bin/gradle assembleDebug --no-daemon --stacktrace
+  artifacts:
+    name: "LiveSwapAI-GPU-debug-apk"
+    paths:
+      - app/build/outputs/apk/debug/*.apk
+    expire_in: 14 days

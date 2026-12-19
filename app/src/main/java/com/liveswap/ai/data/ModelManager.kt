@@ -25,19 +25,16 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Manages on-device AI model files inside `context.filesDir/models/`:
- * - `face_landmarker.task` (MediaPipe)
+ * - `face_landmarker.task` (MediaPipe GPU)
  * - `w600k_r50.onnx` (InsightFace ArcFace)
- * - `inswapper_128.onnx` (InSwapper 128 FP32 or FP16)
- * - `emap.bin` (auto-extracted 512x512 projection matrix cached from `inswapper_128.onnx`)
- *
- * Supports both in-app HTTP streaming downloads (with progress & cancel) and offline local file
- * import via Android Storage Access Framework (SAF).
+ * - `inswapper_128.onnx` (defaults to fast FP16 ~277 MB; also supports FP32 ~554 MB)
+ * - `emap.bin` (auto-extracted 512x512 projection matrix cached from InSwapper)
  */
 class ModelManager(private val context: Context) {
 
     companion object {
         private const val TAG = "ModelManager"
-        private const val PREFS_NAME = "liveswap_model_urls"
+        private const val PREFS_NAME = "liveswap_model_urls_v2"
         private const val EMAP_CACHE_NAME = "emap.bin"
     }
 
@@ -102,10 +99,6 @@ class ModelManager(private val context: Context) {
         }
     }
 
-    /**
-     * Streams a model file from its configured URL into a `.part` temp file, validates that
-     * it is a real binary model (not an HTML error page), and atomically moves it into place.
-     */
     suspend fun downloadModel(id: ModelId): Result<File> = withContext(Dispatchers.IO) {
         val url = _statuses.value[id]?.customUrl?.trim().orEmpty().ifEmpty { id.defaultUrl }
         val targetFile = getModelFile(id)
@@ -121,7 +114,7 @@ class ModelManager(private val context: Context) {
 
         val request = Request.Builder()
             .url(url)
-            .header("User-Agent", "LiveSwapAI-Android/1.0")
+            .header("User-Agent", "LiveSwapAI-Android/2.0")
             .build()
 
         val call = httpClient.newCall(request)
@@ -184,9 +177,7 @@ class ModelManager(private val context: Context) {
 
                 if (downloaded < id.minValidBytes) {
                     partFile.delete()
-                    throw IOException(
-                        "File tải về quá nhỏ (${formatMb(downloaded)}), có thể bị gián đoạn hoặc sai link."
-                    )
+                    throw IOException("File tải về quá nhỏ (${formatMb(downloaded)}), có thể bị gián đoạn hoặc sai link.")
                 }
 
                 if (targetFile.exists()) targetFile.delete()
@@ -237,9 +228,6 @@ class ModelManager(private val context: Context) {
         }
     }
 
-    /**
-     * Imports a user-selected local model file from phone storage via SAF [Uri].
-     */
     suspend fun importLocalModel(id: ModelId, uri: Uri): Result<File> = withContext(Dispatchers.IO) {
         val targetFile = getModelFile(id)
         val partFile = File(modelsDir, "${id.fileName}.import")

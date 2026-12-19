@@ -7,6 +7,7 @@ import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import android.util.Half
 import android.util.Log
+import org.opencv.core.Core
 import org.opencv.core.Mat
 import org.opencv.core.Scalar
 import org.opencv.core.Size
@@ -17,8 +18,8 @@ import java.nio.ByteOrder
 import kotlin.math.sqrt
 
 /**
- * Runs InsightFace ArcFace recognition (`w600k_r50.onnx`) on a 112x112 aligned RGB face crop
- * to produce a 512-dimensional L2-normalized identity embedding vector.
+ * Runs InsightFace ArcFace recognition (`w600k_r50.onnx`) once per imported target portrait
+ * to extract its 512-dim L2-normalized identity embedding vector.
  */
 class ArcFaceRecognizer {
 
@@ -53,7 +54,6 @@ class ArcFaceRecognizer {
                 runCatching { addXnnpack(mapOf("intra_op_num_threads" to threads.toString())) }
             }
 
-            // Pass file path string directly to avoid copying 174 MB onto the JVM heap
             val created = env.createSession(modelFile.absolutePath, options)
             val firstInput = created.inputInfo.entries.first()
             inputName = firstInput.key
@@ -69,15 +69,8 @@ class ArcFaceRecognizer {
         }
     }
 
-    /**
-     * Aligns the target face from [portraitRgb] (CV_8UC3, RGB) using its 478 normalized landmarks
-     * and extracts its L2-normalized 512-dim ArcFace identity vector.
-     */
     @Synchronized
-    fun extractEmbedding(
-        portraitRgb: Mat,
-        normalizedLandmarks: FloatArray
-    ): FloatArray? {
+    fun extractEmbedding(portraitRgb: Mat, normalizedLandmarks: FloatArray): FloatArray? {
         val activeSession = session ?: return null
         val kps5 = FaceAlignment.extractFiveKeypoints(
             normalizedLandmarks = normalizedLandmarks,
@@ -96,7 +89,7 @@ class ArcFaceRecognizer {
                 affineMat,
                 Size(INPUT_SIZE.toDouble(), INPUT_SIZE.toDouble()),
                 Imgproc.INTER_LINEAR,
-                org.opencv.core.Core.BORDER_CONSTANT,
+                Core.BORDER_CONSTANT,
                 Scalar(0.0, 0.0, 0.0)
             )
             return runInference(activeSession, aligned112)
@@ -148,12 +141,9 @@ class ArcFaceRecognizer {
                 val raw = FloatArray(EMBEDDING_DIM)
                 if (outTensor.info.type == OnnxJavaType.FLOAT16) {
                     val sb = outTensor.shortBuffer
-                    for (i in 0 until EMBEDDING_DIM) {
-                        raw[i] = Half.toFloat(sb.get(i))
-                    }
+                    for (i in 0 until EMBEDDING_DIM) raw[i] = Half.toFloat(sb.get(i))
                 } else {
-                    val fb = outTensor.floatBuffer
-                    fb.get(raw)
+                    outTensor.floatBuffer.get(raw)
                 }
                 return l2Normalize(raw)
             }
